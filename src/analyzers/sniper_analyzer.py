@@ -32,12 +32,25 @@ class TokenTradeAnalysis:
     sniper_tx_hash: Optional[str] = None
     total_early_trades: int = 0
     early_trades_data: List[Dict[str, Any]] = field(default_factory=list)
+
+    # Sniper exit tracking
+    sniper_fully_exited: bool = False
+    sniper_exit_position: Optional[int] = None
+    sniper_total_bought: Optional[float] = None
+    sniper_total_sold: Optional[float] = None
+
     # Social data
     zora_profile_id: Optional[str] = None
     twitter_username: Optional[str] = None
+    twitter_follower_count: Optional[int] = None
     twitter_score: Optional[int] = None
     farcaster_username: Optional[str] = None
-    follower_count: Optional[int] = None
+    farcaster_follower_count: Optional[int] = None
+    tiktok_username: Optional[str] = None
+    tiktok_follower_count: Optional[int] = None
+    instagram_username: Optional[str] = None
+    instagram_follower_count: Optional[int] = None
+    follower_count: Optional[int] = None  # Total followers across all platforms
     is_verified_creator: bool = False
 
 
@@ -213,7 +226,7 @@ class SniperAnalyzer:
             # Get earliest trades for the pair
             early_trades = self.codex_api.get_token_events(
                 token_address=pair_address,  # Use pair address!
-                limit=20,  # Get first 20 trades to ensure we have at least 15 buys
+                limit=100,  # Get more trades to ensure we have at least 20 buys
                 direction="ASC"
             )
 
@@ -221,33 +234,84 @@ class SniperAnalyzer:
                 print(f"Token {pair_info.get('base_symbol') or pair_info['base_token'][:10]}... 未找到交易记录")
                 return None
 
-            # Filter and process buy trades
-            buy_trades = []
-            sniper_position = None
+            # Process trades to track sniper's full cycle
+            all_trades_for_analysis = []
+            buy_trades_collected = []
+            sniper_trades = []
+            sniper_first_buy_position = None
             sniper_trade_data = None
+            sniper_total_bought = 0  # Track sniper's total tokens bought
+            sniper_total_sold = 0    # Track sniper's total tokens sold
+            sniper_fully_exited = False
+            sniper_exit_trade = None
 
             for trade in early_trades:
-                if trade.get('eventDisplayType', '').lower() == 'buy':
-                    buy_trades.append(trade)
+                trade_type = trade.get('eventDisplayType', '').lower()
+                is_sniper_trade = trade.get('maker', '').lower() == sniper_address.lower()
 
-                    # Check if this is our sniper's trade
-                    if trade.get('maker', '').lower() == sniper_address.lower():
-                        if sniper_position is None:  # First occurrence
-                            sniper_position = len(buy_trades)
+                # Track buy trades specifically
+                if trade_type == 'buy':
+                    buy_trades_collected.append(trade)
+                    all_trades_for_analysis.append(trade)
+
+                    # Check if this is our sniper's buy
+                    if is_sniper_trade:
+                        if sniper_first_buy_position is None:  # First buy occurrence
+                            sniper_first_buy_position = len(buy_trades_collected)
                             sniper_trade_data = trade
+                        sniper_trades.append(trade)
 
-                    # Stop after 20 buy trades
-                    if len(buy_trades) >= 20:
+                        # Track sniper's bought amount
+                        if 'data' in trade and trade['data']:
+                            amount = self._safe_float(trade['data'].get('amountNonLiquidityToken'))
+                            if amount:
+                                sniper_total_bought += amount
+                else:
+                    # Also include sells for complete picture
+                    all_trades_for_analysis.append(trade)
+
+                    # Check if this is sniper's sell
+                    if is_sniper_trade and trade_type == 'sell':
+                        if 'data' in trade and trade['data']:
+                            amount = self._safe_float(trade['data'].get('amountNonLiquidityToken'))
+                            if amount:
+                                sniper_total_sold += amount
+
+                                # Check if sniper has fully exited
+                                if sniper_total_sold >= sniper_total_bought * 0.95:  # 95% sold = fully exited
+                                    sniper_fully_exited = True
+                                    sniper_exit_trade = trade
+                                    # Continue for a few more trades to show impact
+                                    # But mark this as the exit point
+
+                # Stopping conditions:
+                # 1. If sniper fully exited, include 5 more trades after exit to show impact
+                # 2. Otherwise, stop when we have 20 buy trades
+                if sniper_fully_exited:
+                    trades_after_exit = len([t for t in all_trades_for_analysis if all_trades_for_analysis.index(t) > all_trades_for_analysis.index(sniper_exit_trade)])
+                    if trades_after_exit >= 5:
                         break
+                elif len(buy_trades_collected) >= 20:
+                    break
 
             # Build analysis
             analysis = TokenTradeAnalysis(
                 token_address=pair_info['base_token'],
                 token_symbol=pair_info.get('base_symbol'),
                 pair_address=pair_address,
-                sniper_position=sniper_position,
-                total_early_trades=len(buy_trades)
+                sniper_position=sniper_first_buy_position,
+                total_early_trades=len(all_trades_for_analysis),
+                sniper_fully_exited=sniper_fully_exited,
+                sniper_total_bought=sniper_total_bought,
+                sniper_total_sold=sniper_total_sold
             )
+
+            # Find exit position if sniper fully exited
+            if sniper_fully_exited and sniper_exit_trade:
+                for i, trade in enumerate(all_trades_for_analysis, 1):
+                    if trade == sniper_exit_trade:
+                        analysis.sniper_exit_position = i
+                        break
 
             # Add sniper trade details if found
             if sniper_trade_data:
@@ -266,31 +330,99 @@ class SniperAnalyzer:
 
                     # Calculate market cap if we have price per token
                     if analysis.sniper_buy_price_per_token:
-                        # Simplified MC calculation - would need total supply for accurate MC
-                        analysis.sniper_buy_mc = analysis.sniper_buy_price_per_token * 1000000000  # Assuming 1B supply
+                        # Zora Creator Token: 5亿流通量
+                        analysis.sniper_buy_mc = analysis.sniper_buy_price_per_token * 1000000000  # 5亿流通量
 
-            # Process all 20 early trades data for analysis
-            for i, trade in enumerate(buy_trades[:20], 1):
+            # Process all 20 early trades data for analysis with Zora economics
+            cumulative_liquidity = 0  # Track liquidity accumulation
+            cumulative_volume = 0  # Track total volume
+            buy_volume = 0  # Track buy volume
+            sell_volume = 0  # Track sell volume
+            buy_count_total = 0
+            sell_count = 0
+            cumulative_token_bought = 0  # Track cumulative tokens bought for supply estimation
+            cumulative_token_sold = 0  # Track cumulative tokens sold
+
+            for i, trade in enumerate(all_trades_for_analysis, 1):
+                trade_type = trade.get('eventDisplayType', '').lower()
+
                 trade_info = {
                     'position': i,
-                    'maker': trade.get('maker'),  # Keep full address of each buyer
+                    'maker': trade.get('maker'),  # Keep full address
                     'timestamp': trade.get('timestamp'),
                     'tx_hash': trade.get('transactionHash'),
+                    'trade_type': trade_type,  # buy or sell
                     'price_per_token': None,
                     'amount': None,
                     'total_usd': None,
                     'market_cap': None,
+                    'cumulative_liquidity': None,
+                    'cumulative_volume': None,
+                    'cumulative_buy_volume': None,
+                    'cumulative_sell_volume': None,
+                    'buy_sell_ratio': None,  # Buy volume / Sell volume
+                    'liquidity_ratio': None,
                     'is_sniper': trade.get('maker', '').lower() == sniper_address.lower()  # Flag sniper's trade
                 }
 
                 if 'data' in trade and trade['data']:
                     swap_data = trade['data']
-                    trade_info['price_per_token'] = self._safe_float(swap_data.get('priceUsd'))
-                    trade_info['amount'] = self._safe_float(swap_data.get('amountNonLiquidityToken'))
-                    trade_info['total_usd'] = self._safe_float(swap_data.get('priceUsdTotal'))
-                    # Simple MC calculation
-                    if trade_info['price_per_token']:
-                        trade_info['market_cap'] = trade_info['price_per_token'] * 1000000000
+                    price_usd = self._safe_float(swap_data.get('priceUsd'))
+                    amount = self._safe_float(swap_data.get('amountNonLiquidityToken'))
+                    total_usd = self._safe_float(swap_data.get('priceUsdTotal'))
+
+                    trade_info['price_per_token'] = price_usd
+                    trade_info['amount'] = amount
+                    trade_info['total_usd'] = total_usd
+
+                    # Calculate cumulative metrics
+                    if total_usd:
+                        # Add LP fee (0.2% of trade) to cumulative liquidity
+                        lp_fee = total_usd * 0.002
+                        cumulative_liquidity += lp_fee
+                        cumulative_volume += total_usd
+
+                        # Track buy/sell volumes and token amounts separately
+                        if trade_type == 'buy':
+                            buy_volume += total_usd
+                            buy_count_total += 1
+                            if amount:
+                                cumulative_token_bought += amount
+                        elif trade_type == 'sell':
+                            sell_volume += total_usd
+                            sell_count += 1
+                            if amount:
+                                cumulative_token_sold += amount
+
+                        trade_info['cumulative_liquidity'] = cumulative_liquidity
+                        trade_info['cumulative_volume'] = cumulative_volume
+                        trade_info['cumulative_buy_volume'] = buy_volume
+                        trade_info['cumulative_sell_volume'] = sell_volume
+
+                        # Calculate buy/sell ratio
+                        if sell_volume > 0:
+                            trade_info['buy_sell_ratio'] = buy_volume / sell_volume
+                        elif buy_volume > 0:
+                            trade_info['buy_sell_ratio'] = float('inf')  # Only buys, no sells
+
+                    # Calculate market cap based on Zora Creator Token model
+                    if price_usd:
+                        # Zora Creator Tokens specification:
+                        # - Total Supply: 1B (1,000,000,000) - fixed
+                        # - Circulating Supply: 500M (500,000,000) - fixed, tradeable on market
+                        # - Non-circulating: 500M (likely reserved for team/incentives)
+                        #
+                        # This is a fixed supply model, not dynamic minting/burning
+                        # Market cap = price × 500M (always)
+                        circulating_supply = 1000000000  # 5亿固定流通量
+
+                        # Market cap = price × circulating supply
+                        trade_info['market_cap'] = price_usd * circulating_supply
+                        trade_info['circulating_supply'] = circulating_supply
+
+                        # Calculate liquidity ratio if we have market cap
+                        if trade_info['market_cap'] and cumulative_liquidity > 0:
+                            trade_info['liquidity_ratio'] = cumulative_liquidity / trade_info['market_cap']
 
                 analysis.early_trades_data.append(trade_info)
 
@@ -318,10 +450,38 @@ class SniperAnalyzer:
 
                 if profile:
                     analysis.zora_profile_id = profile.profile_id
-                    analysis.twitter_username = profile.twitter_username
-                    analysis.farcaster_username = profile.farcaster_username
                     analysis.is_verified_creator = profile.is_verified
-                    # TODO: Add follower count from profile if available
+
+                    # Add social accounts - only those with values
+                    if profile.twitter_username:
+                        analysis.twitter_username = profile.twitter_username
+                        analysis.twitter_follower_count = profile.twitter_follower_count
+
+                    if profile.farcaster_username:
+                        analysis.farcaster_username = profile.farcaster_username
+                        analysis.farcaster_follower_count = profile.farcaster_follower_count
+
+                    if profile.tiktok_username:
+                        analysis.tiktok_username = profile.tiktok_username
+                        analysis.tiktok_follower_count = profile.tiktok_follower_count
+
+                    if profile.instagram_username:
+                        analysis.instagram_username = profile.instagram_username
+                        analysis.instagram_follower_count = profile.instagram_follower_count
+
+                    # Calculate total follower count across all platforms
+                    total_followers = 0
+                    if profile.twitter_follower_count:
+                        total_followers += profile.twitter_follower_count
+                    if profile.farcaster_follower_count:
+                        total_followers += profile.farcaster_follower_count
+                    if profile.tiktok_follower_count:
+                        total_followers += profile.tiktok_follower_count
+                    if profile.instagram_follower_count:
+                        total_followers += profile.instagram_follower_count
+
+                    if total_followers > 0:
+                        analysis.follower_count = total_followers
 
                     # Get Twitter score if username exists
                     if profile.twitter_username:

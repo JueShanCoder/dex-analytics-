@@ -304,7 +304,7 @@ class CodexAPI:
             print(f"Error fetching token info: {e}")
             return {}
 
-    def get_token_events(self, token_address: str, network_id: int = 8453, limit: int = 20, direction: str = "ASC") -> List[Dict[str, Any]]:
+    def get_token_events(self, token_address: str, network_id: int = 8453, limit: int = 200, direction: str = "ASC") -> List[Dict[str, Any]]:
         """
         Get token events for a specific token
 

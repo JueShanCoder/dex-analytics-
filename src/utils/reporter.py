@@ -7,6 +7,7 @@ import pandas as pd
 from typing import List, Dict, Any
 from datetime import datetime
 from pathlib import Path
+from collections import OrderedDict
 from tabulate import tabulate
 from colorama import Fore, Style, init
 
@@ -184,6 +185,35 @@ class Reporter:
 
         print(f"\n{Fore.GREEN}✅ JSON报告已保存至: {filename}{Style.RESET_ALL}")
 
+    def _format_number(self, num: float) -> str:
+        """Format number with K/M/B suffix"""
+        if num is None:
+            return ""
+
+        if num >= 1_000_000_000:
+            return f"{num/1_000_000_000:.2f}B"
+        elif num >= 1_000_000:
+            return f"{num/1_000_000:.2f}M"
+        elif num >= 1_000:
+            return f"{num/1_000:.2f}K"
+        else:
+            return f"{num:.2f}"
+
+    def _format_price(self, price: float) -> str:
+        """Format price avoiding scientific notation"""
+        if price is None:
+            return ""
+
+        if price < 0.00001:
+            # For very small prices, show more decimal places
+            return f"{price:.10f}"
+        elif price < 0.01:
+            return f"{price:.8f}"
+        elif price < 1:
+            return f"{price:.6f}"
+        else:
+            return f"{price:.4f}"
+
     def _save_csv_report(self, results: List[SniperAnalysisResult]):
         """Save report as CSV - one file per token with all 20 trades"""
         timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
@@ -203,38 +233,32 @@ class Reporter:
 
                 # Create filename with token symbol and address
                 safe_symbol = (ta.token_symbol or 'UNKNOWN').replace('/', '_').replace('\\', '_').replace(' ', '_')
-                filename = analysis_dir / f"{safe_symbol}_{ta.token_address}.csv"
 
-                # Prepare data for this token - include ALL 20 trades
+                # Add exit status to filename if sniper fully exited
+                if ta.sniper_fully_exited:
+                    filename = analysis_dir / f"{safe_symbol}_{ta.token_address}_EXITED.csv"
+                else:
+                    filename = analysis_dir / f"{safe_symbol}_{ta.token_address}.csv"
+
+                # Prepare data for this token
                 token_trades = []
 
                 for trade in ta.early_trades_data:
                     trade_row = {
                         'position': trade.get('position'),
-                        'buyer_address': trade.get('maker'),
+                        'tradeType': trade.get('trade_type', ''),  # buy/sell
+                        'maker': trade.get('maker'),  # Codex原始字段
                         'is_sniper': '✓' if trade.get('is_sniper', False) else '',
                         'timestamp': trade.get('timestamp'),
-                        'tx_hash': trade.get('tx_hash'),
-                        'price_per_token_usd': trade.get('price_per_token'),
-                        'token_amount': trade.get('amount'),
-                        'total_usd': trade.get('total_usd'),
-                        'market_cap': trade.get('market_cap'),
-                        'price_change_from_first_pct': None,
-                        'price_change_from_sniper_pct': None
+                        'transactionHash': trade.get('tx_hash'),  # Codex原始字段
+                        'priceUsd': self._format_price(trade.get('price_per_token')),  # Codex原始字段：每token价格
+                        'amountNonLiquidityToken': self._format_number(trade.get('amount')),  # Codex原始字段：token数量
+                        'priceUsdTotal': f"${trade.get('total_usd', 0):.2f}" if trade.get('total_usd') else "",  # Codex原始字段：总价值USD
+                        'circulatingSupply': self._format_number(trade.get('circulating_supply')),  # 动态流通量
+                        'marketCap': self._format_number(trade.get('market_cap')),
+                        'cumulativeLiquidity': f"${trade.get('cumulative_liquidity', 0):.2f}" if trade.get('cumulative_liquidity') else "",  # 累积流动性
+                        'liquidityRatio': f"{trade.get('liquidity_ratio', 0)*100:.4f}%" if trade.get('liquidity_ratio') else ""  # 流动性比率
                     }
-
-                    # Calculate price change from first buyer
-                    if ta.early_trades_data and ta.early_trades_data[0].get('price_per_token'):
-                        first_price = ta.early_trades_data[0].get('price_per_token')
-                        if trade.get('price_per_token') and first_price > 0:
-                            price_diff_first = trade.get('price_per_token') - first_price
-                            trade_row['price_change_from_first_pct'] = (price_diff_first / first_price) * 100
-
-                    # Calculate price change from sniper's entry
-                    if ta.sniper_buy_price_per_token and ta.sniper_buy_price_per_token > 0:
-                        if trade.get('price_per_token'):
-                            price_diff = trade.get('price_per_token') - ta.sniper_buy_price_per_token
-                            trade_row['price_change_from_sniper_pct'] = (price_diff / ta.sniper_buy_price_per_token) * 100
 
                     token_trades.append(trade_row)
 
@@ -242,16 +266,161 @@ class Reporter:
                 if token_trades:
                     df = pd.DataFrame(token_trades)
                     df.to_csv(filename, index=False)
-                    created_files.append((filename, ta.token_symbol, len(token_trades)))
+
+                    # Add exit status to tracking
+                    if ta.sniper_fully_exited:
+                        status = f"已退出@{ta.sniper_exit_position}"
+                    else:
+                        status = "仍持有"
+                    created_files.append((filename, ta.token_symbol, len(token_trades), status))
+
+        # Create summary analysis CSV for trading strategy
+        self._create_strategy_summary(analysis_dir, results, sniper_address)
 
         if created_files:
             print(f"\n{Fore.GREEN}✅ 已生成 {len(created_files)} 个Token交易明细文件:{Style.RESET_ALL}")
             print(f"   📁 目录: {analysis_dir}")
             print(f"   🎯 狙击手: {sniper_address}")
             print(f"\n   文件列表:")
-            for f, symbol, count in created_files:
-                print(f"   📄 {f.name} ({count}条交易)")
+            for f, symbol, count, status in created_files:
+                print(f"   📄 {f.name} ({count}条交易) - {status}")
             print(f"\n   每个文件包含该Token的前20笔买入交易明细")
+
+    def _create_strategy_summary(self, analysis_dir: Path, results: List[SniperAnalysisResult], sniper_address: str):
+        """Create a summary CSV with trading strategy insights"""
+        if not results or not results[0].token_analyses:
+            return
+
+        summary_filename = analysis_dir / "trading_strategy_summary.csv"
+        strategy_data = []
+
+        for result in results:
+            for ta in result.token_analyses:
+                if not ta.early_trades_data:
+                    continue
+
+                # Separate buy and sell trades
+                buy_trades = [t for t in ta.early_trades_data if t.get('trade_type') == 'buy'][:20]
+                sell_trades = [t for t in ta.early_trades_data if t.get('trade_type') == 'sell']
+
+                if not buy_trades:
+                    continue
+
+                # Calculate average buy sizes by position ranges
+                def calc_avg_usd(trades_slice):
+                    if not trades_slice:
+                        return 0
+                    total = sum(t.get('total_usd', 0) for t in trades_slice)
+                    return total / len(trades_slice) if trades_slice else 0
+
+                avg_1_5 = calc_avg_usd(buy_trades[:5])
+                avg_6_10 = calc_avg_usd(buy_trades[5:10])
+                avg_11_15 = calc_avg_usd(buy_trades[10:15])
+                avg_16_20 = calc_avg_usd(buy_trades[15:20])
+
+                # Calculate price and market cap progression for each position
+                first_price = buy_trades[0].get('price_per_token', 0) if buy_trades else 0
+                first_mc = buy_trades[0].get('market_cap', 0) if buy_trades else 0
+
+                # Build price and MC change strings for all positions (1-20)
+                price_changes = []
+                mc_changes = []
+
+                for i in range(20):
+                    if i < len(buy_trades):
+                        trade = buy_trades[i]
+                        price = trade.get('price_per_token', 0)
+                        mc = trade.get('market_cap', 0)
+
+                        if first_price > 0 and price > 0:
+                            price_change = ((price - first_price) / first_price) * 100
+                            price_changes.append(f"{price_change:.1f}%")
+                        else:
+                            price_changes.append("N/A")
+
+                        if first_mc > 0 and mc > 0:
+                            mc_change = ((mc - first_mc) / first_mc) * 100
+                            mc_changes.append(f"{mc_change:.1f}%")
+                        else:
+                            mc_changes.append("N/A")
+                    else:
+                        price_changes.append("N/A")
+                        mc_changes.append("N/A")
+
+                # Join all changes into single strings
+                price_changes_str = ",".join(price_changes)
+                mc_changes_str = ",".join(mc_changes)
+
+                # Determine optimal buy amount based on data
+                median_buy = sorted([t.get('total_usd', 0) for t in buy_trades[:10]])[len(buy_trades[:10])//2] if buy_trades[:10] else 50
+
+                # Strategy recommendations
+                if ta.sniper_position and ta.sniper_position <= 5:
+                    position_quality = "优秀"
+                elif ta.sniper_position and ta.sniper_position <= 10:
+                    position_quality = "良好"
+                else:
+                    position_quality = "一般"
+
+                # Calculate expected profit at position 10 for reference
+                expected_profit = 0
+                if len(buy_trades) > 9 and first_price > 0:
+                    tenth_price = buy_trades[9].get('price_per_token', 0)
+                    if tenth_price > 0:
+                        expected_profit = ((tenth_price - first_price) / first_price) * 100
+
+                # 使用OrderedDict并预定义所有字段来保证顺序
+                strategy_row = OrderedDict([
+                    # 1. Token基础信息
+                    ('token_symbol', ta.token_symbol or 'UNKNOWN'),
+                    ('token_address', ta.token_address),
+
+                    # 2. 狙击手信息
+                    ('sniper_position', ta.sniper_position or 'N/A'),
+                    ('sniper_buy_usd', f"${ta.sniper_buy_total_usd:.2f}" if ta.sniper_buy_total_usd else "N/A"),
+                    ('sniper_exit_status', "已退出" if ta.sniper_fully_exited else "仍持有"),
+                    ('position_quality', position_quality),
+
+                    # 3. 社交媒体数据 - 全部放在一起
+                    ('is_verified_creator', "是" if ta.is_verified_creator else "否"),
+                    ('twitter_username', ta.twitter_username or ''),
+                    ('twitter_followers', ta.twitter_follower_count if ta.twitter_follower_count else ''),
+                    ('twitter_score', ta.twitter_score if ta.twitter_score is not None else ''),
+                    ('farcaster_username', ta.farcaster_username or ''),
+                    ('farcaster_followers', ta.farcaster_follower_count if ta.farcaster_follower_count else ''),
+                    ('instagram_username', ta.instagram_username or ''),
+                    ('instagram_followers', ta.instagram_follower_count if ta.instagram_follower_count else ''),
+                    ('tiktok_username', ta.tiktok_username or ''),
+                    ('tiktok_followers', ta.tiktok_follower_count if ta.tiktok_follower_count else ''),
+                    ('total_followers', ta.follower_count if ta.follower_count else ''),
+
+                    # 4. 交易分析数据
+                    ('avg_buy_1-5', f"${avg_1_5:.2f}"),
+                    ('avg_buy_6-10', f"${avg_6_10:.2f}"),
+                    ('avg_buy_11-15', f"${avg_11_15:.2f}"),
+                    ('avg_buy_16-20', f"${avg_16_20:.2f}"),
+                    ('price_changes_1-20', price_changes_str),
+                    ('mc_changes_1-20', mc_changes_str),
+                    ('total_buy_trades', len(buy_trades)),
+                    ('total_sell_trades', len(sell_trades)),
+                    ('median_buy_amount', f"${median_buy:.2f}"),
+                    ('suggested_buy_amount', f"${median_buy * 1.5:.2f}"),
+                    ('expected_profit_if_top5', f"{expected_profit:.1f}%"),
+                ])
+                strategy_data.append(strategy_row)
+
+        if strategy_data:
+            df = pd.DataFrame(strategy_data)
+            df.to_csv(summary_filename, index=False)
+            print(f"\n{Fore.CYAN}📊 交易策略汇总分析已生成:{Style.RESET_ALL}")
+            print(f"   📄 {summary_filename.name}")
+            print(f"\n   该文件包含:")
+            print(f"   • 狙击手进场位置质量评估")
+            print(f"   • 社交媒体数据（Twitter/Farcaster用户名、粉丝数、评分）")
+            print(f"   • 不同位置的平均买入金额")
+            print(f"   • 价格变化趋势（每个位置的涨幅）")
+            print(f"   • 建议买入金额（基于历史数据）")
+            print(f"   • 预期利润空间")
 
     def print_profit_analysis(self, result: SniperAnalysisResult):
         """

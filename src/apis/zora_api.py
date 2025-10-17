@@ -16,7 +16,13 @@ class ZoraProfile:
     bio: str
     creator_coin_address: Optional[str] = None
     twitter_username: Optional[str] = None
+    twitter_follower_count: Optional[int] = None
     farcaster_username: Optional[str] = None
+    farcaster_follower_count: Optional[int] = None
+    tiktok_username: Optional[str] = None
+    tiktok_follower_count: Optional[int] = None
+    instagram_username: Optional[str] = None
+    instagram_follower_count: Optional[int] = None
     market_cap: Optional[float] = None
     market_cap_delta_24h: Optional[float] = None
     total_volume: Optional[float] = None
@@ -94,9 +100,19 @@ class ZoraAPI:
             socialAccounts {
               twitter {
                 username
+                followerCount
               }
               farcaster {
                 username
+                followerCount
+              }
+              tiktok {
+                username
+                followerCount
+              }
+              instagram {
+                username
+                followerCount
               }
             }
           }
@@ -139,13 +155,37 @@ class ZoraAPI:
                     profile.volume_24h = self._safe_float(coin_data.get('volume24h'))
                     profile.unique_holders = self._safe_int(coin_data.get('uniqueHolders'))
 
-                # Extract social accounts
+                # Extract social accounts - only add fields that have values
                 if 'socialAccounts' in profile_data and profile_data['socialAccounts']:
                     social = profile_data['socialAccounts']
-                    if social.get('twitter') and social['twitter'].get('username'):
-                        profile.twitter_username = social['twitter']['username']
-                    if social.get('farcaster') and social['farcaster'].get('username'):
-                        profile.farcaster_username = social['farcaster']['username']
+
+                    # Twitter
+                    if social.get('twitter'):
+                        twitter_data = social['twitter']
+                        if twitter_data and twitter_data.get('username'):
+                            profile.twitter_username = twitter_data['username']
+                            profile.twitter_follower_count = self._safe_int(twitter_data.get('followerCount'))
+
+                    # Farcaster
+                    if social.get('farcaster'):
+                        farcaster_data = social['farcaster']
+                        if farcaster_data and farcaster_data.get('username'):
+                            profile.farcaster_username = farcaster_data['username']
+                            profile.farcaster_follower_count = self._safe_int(farcaster_data.get('followerCount'))
+
+                    # TikTok
+                    if social.get('tiktok'):
+                        tiktok_data = social['tiktok']
+                        if tiktok_data and tiktok_data.get('username'):
+                            profile.tiktok_username = tiktok_data['username']
+                            profile.tiktok_follower_count = self._safe_int(tiktok_data.get('followerCount'))
+
+                    # Instagram
+                    if social.get('instagram'):
+                        instagram_data = social['instagram']
+                        if instagram_data and instagram_data.get('username'):
+                            profile.instagram_username = instagram_data['username']
+                            profile.instagram_follower_count = self._safe_int(instagram_data.get('followerCount'))
 
                 return profile
 
